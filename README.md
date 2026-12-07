@@ -1,98 +1,214 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Puvana Backend
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Puvana is a delivery-route management backend for a driver mobile app and an
+administrative workflow. It provides role-based authentication, driver and
+saved-location management, daily route planning, delivery-stop progress, and
+driver location reporting through a REST API.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+The API is built with **NestJS and TypeScript**, persists application data in
+**MongoDB** through Mongoose, and uses **OpenRouteService (ORS)** for
+travel-time estimates and driving directions.
 
-## Description
+## Project at a glance
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+| Area | Implementation |
+| --- | --- |
+| API framework | NestJS 10, TypeScript |
+| Database | MongoDB with Mongoose schemas |
+| Authentication | JWT bearer tokens, Passport, bcrypt password hashing |
+| Request validation | `class-validator` and NestJS `ValidationPipe` |
+| Routing | OpenRouteService matrix and directions APIs, with a local estimate fallback |
+| Deployment configuration | Render service definition in `render.yaml` |
 
-## Project setup
+## Capabilities
 
-```bash
-$ pnpm install
+### Driver and administrator access
+
+- Separate driver and administrator login endpoints issue signed JWT access
+  tokens.
+- Driver passwords are stored as bcrypt hashes. Suspended drivers are denied
+  access at login and when a token is used.
+- JWT claims identify the subject and role. Guards and role metadata protect
+  driver-only and administrator-only operations.
+- Administrators can create driver accounts, list drivers, activate or suspend
+  accounts, and delete driver records.
+
+### Daily delivery routes
+
+- Drivers can save named delivery locations with latitude and longitude.
+- A route can be planned from the driver's current coordinates using all saved
+  locations or a selected subset.
+- Stops include their delivery order, status, distance estimate, ETA, and
+  timestamps for when work starts and completes.
+- Drivers can start a planned route, record a stop as delivered or not
+  delivered, and revise the remaining route by adding or removing pending
+  stops.
+- Administrators can review routes, optionally filtered by driver.
+
+### Location and directions
+
+- Drivers can set their online status and submit coordinate updates.
+- The latest submitted location is available to administrators.
+- The backend uses ORS driving distances and durations when an API key is
+  configured. Route ordering uses a **greedy nearest-next heuristic**: at each
+  step, it selects the remaining stop with the shortest estimated travel
+  duration from the current point. This is a practical heuristic, not a
+  guaranteed globally optimal solution.
+- Without ORS routing data, stop ordering falls back to straight-line distance
+  and a nominal speed estimate. The directions endpoint returns a straight
+  segment when directions cannot be fetched.
+
+## Architecture
+
+The code is organized around NestJS feature modules:
+
+```text
+src/
+├── common/                 # JWT strategy, auth/role guards, decorators, ORS service
+├── models/                 # Mongoose schemas for admins, drivers, routes, locations
+├── modules/
+│   ├── auth/               # Driver and admin login
+│   ├── admin/              # Driver administration and route review
+│   ├── driver/             # Driver profile, route, location, and status API
+│   ├── daily-routes/       # Route planning and stop state transitions
+│   ├── driver-locations/   # Location update and latest-location lookup
+│   └── saved-locations/    # Driver-owned saved delivery locations
+└── main.ts                 # App bootstrap, validation, CORS, and HTTP listener
 ```
 
-## Compile and run the project
+`AppModule` loads environment configuration, connects to MongoDB, and imports
+the feature modules. A global validation pipe transforms incoming values,
+removes no unexpected fields silently, and rejects requests containing
+non-whitelisted properties. The API does not currently configure a global
+route prefix.
 
-```bash
-# development
-$ pnpm run start
+## Route lifecycle
 
-# watch mode
-$ pnpm run start:dev
+1. A driver signs in and receives a JWT.
+2. The driver saves delivery locations, then requests a route using their
+   current coordinates. The API orders the selected stops and stores a daily
+   route with `planned` status.
+3. Starting a route changes the route and first stop to `in_progress`.
+4. The driver reports each stop as `delivered` or `not_delivered`; the next
+   pending stop becomes active.
+5. Once no pending stops remain, the route is marked `completed`.
+6. While a route is active, pending stops can be re-optimized from updated
+   coordinates, with completed/in-progress stops retained as route history.
 
-# production mode
-$ pnpm run start:prod
+Route statuses are `planned`, `in_progress`, and `completed`. Stop statuses
+are `pending`, `in_progress`, `delivered`, and `not_delivered`.
+
+## Getting started
+
+### Requirements
+
+- Node.js 20 or newer
+- pnpm
+- MongoDB (local or hosted)
+- An OpenRouteService API key for provider-backed routing; it is optional
+  because the backend includes a basic fallback
+
+### Configure environment
+
+Create a `.env` file in the project root:
+
+```dotenv
+MONGO_URI=mongodb://localhost:27017/puvana
+JWT_SECRET=replace-with-a-long-random-secret
+ORS_API_KEY=your-openrouteservice-api-key
+PORT=3000
 ```
 
-## Run tests
+`MONGO_URI` defaults to a local `driver-delivery` database when omitted.
+`JWT_SECRET` must be set to a strong, private value for JWT signing and
+verification. `ORS_API_KEY` may be omitted to use the local routing fallback.
+Keep `.env` files and provider credentials out of version control.
+
+### Install and run
 
 ```bash
-# unit tests
-$ pnpm run test
-
-# e2e tests
-$ pnpm run test:e2e
-
-# test coverage
-$ pnpm run test:cov
+pnpm install
+pnpm run start:dev
 ```
 
-## Deployment
+The API listens on port `3000` by default, or on the port provided by the
+`PORT` environment variable.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+### Build for production
 
 ```bash
-$ pnpm install -g @nestjs/mau
-$ mau deploy
+pnpm run build
+pnpm run start:prod
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+The repository includes a Render web-service definition. Configure
+`MONGO_URI`, `JWT_SECRET`, and (if using ORS) `ORS_API_KEY` as deployment
+environment variables before starting the service.
 
-## Resources
+## API reference
 
-Check out a few resources that may come in handy when working with NestJS:
+Protected endpoints require:
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+```http
+Authorization: Bearer <access-token>
+Content-Type: application/json
+```
 
-## Support
+| Method | Endpoint | Access | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/auth/driver/login` | Public | Sign in with `workerCode` and `password` |
+| `POST` | `/auth/admin/login` | Public | Sign in with `email` and `password` |
+| `GET` | `/drivers/me` | Driver | Read the authenticated driver's profile |
+| `GET` | `/drivers/me/saved-locations` | Driver | List the driver's saved locations |
+| `POST` | `/drivers/me/saved-locations` | Driver | Save a location using `name`, `lat`, and `lng` |
+| `POST` | `/drivers/me/daily-route/plan` | Driver | Plan today's route from `currentLat`, `currentLng`, and optional `locationIds` |
+| `GET` | `/drivers/me/daily-route` | Driver | Read today's active or most recent route |
+| `POST` | `/drivers/me/daily-route/start` | Driver | Start a planned route |
+| `PATCH` | `/drivers/me/daily-route/stops/:stopId` | Driver | Set a stop status to `delivered` or `not_delivered` |
+| `PATCH` | `/drivers/me/daily-route/modify` | Driver | Re-optimize pending stops using current coordinates and optional add/remove IDs |
+| `POST` | `/drivers/me/daily-route/directions` | Driver | Get driving directions between two coordinates |
+| `PATCH` | `/drivers/me/online-status` | Driver | Update `isOnline` |
+| `POST` | `/drivers/me/location` | Driver | Submit a `lat`/`lng` location update |
+| `POST` | `/admin/seed` | Admin | Ensure an administrator account exists from `email` and `password` |
+| `POST` | `/admin/drivers` | Admin | Create a driver account |
+| `GET` | `/admin/drivers` | Admin | List drivers |
+| `PATCH` | `/admin/drivers/:driverId/status` | Admin | Set `isActive` |
+| `DELETE` | `/admin/drivers/:driverId` | Admin | Delete a driver account |
+| `GET` | `/admin/drivers/:driverId/location` | Admin | Read the driver's latest reported location |
+| `GET` | `/admin/routes` | Admin | List routes, optionally filtered by `driverId` |
+| `GET` | `/admin/routes/:routeId` | Admin | Read one route |
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+Request bodies are validated using DTOs. For example, route-planning
+coordinates must be numeric, and unknown body fields are rejected.
 
-## Stay in touch
+## Data model
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+- **Admin**: normalized email and bcrypt password hash.
+- **Driver**: unique worker code, name, bcrypt password hash, active state, and
+  online state.
+- **SavedLocation**: driver-owned name and coordinates.
+- **DailyRoute**: driver, date, lifecycle status, current stop index, and
+  ordered embedded route stops.
+- **DriverLocation**: driver, coordinates, and timestamp for each submitted
+  location update.
 
-## License
+Passwords are excluded from driver-list and profile queries where applicable.
+Location updates are stored as timestamped records; the administrator endpoint
+queries the latest one.
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+## Related project
+
+The companion Flutter application is
+[Puvana Driver](https://github.com/Abdelrahmannassar10/Puvana_driver). It
+consumes this API for driver sign-in, daily route operations, and
+administrator workflows.
+
+## CV-ready project description
+
+**Puvana Delivery Management Backend** — Built a role-secured REST API with
+NestJS, TypeScript, MongoDB, and JWT for driver and administrator workflows.
+Implemented bcrypt-backed authentication, driver account management,
+driver-owned delivery locations, daily route planning with ORS travel-time
+estimates, route and stop lifecycle tracking, and timestamped driver-location
+reporting. Integrated request validation and a fallback routing strategy for
+degraded provider availability.
